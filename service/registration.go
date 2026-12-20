@@ -3,16 +3,18 @@ package service
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/metaRobin/arktts/registration"
 )
 
 // registrationStatus 返回注册器可用性。对应 GET /api/registration/status。
 func (s *Server) registrationStatus(w http.ResponseWriter, r *http.Request) {
 	if s.registration == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
-			"available":          false,
-			"ffmpeg_available":   false,
-			"fingerprint_match":  false,
-			"manifest_exists":    false,
+			"available":         false,
+			"ffmpeg_available":  false,
+			"fingerprint_match": false,
+			"manifest_exists":   false,
 		})
 		return
 	}
@@ -54,8 +56,8 @@ func (s *Server) registerVoice(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "name is required", "")
 		return
 	}
-	if referenceText == "" {
-		writeError(w, http.StatusBadRequest, "reference_text is required", "")
+	if err := registration.ValidateReferenceText(referenceText); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid reference_text", err.Error())
 		return
 	}
 

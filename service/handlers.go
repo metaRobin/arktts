@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"unicode/utf8"
 
 	"github.com/metaRobin/arktts/audio"
 	"github.com/metaRobin/arktts/inference"
@@ -170,8 +171,10 @@ func (s *Server) respondAudio(w http.ResponseWriter, samples []float32, format s
 // buildOptions 从请求构造 GenerateOptions，未提供的字段使用默认值
 // （默认参数与 CLI 一致：temperature=0.7）。
 func buildOptions(req *TtsRequest) (inference.GenerateOptions, error) {
-	if len(req.Text) < 1 || len(req.Text) > 1000 {
-		return inference.GenerateOptions{}, fmt.Errorf("text length must be 1..1000, got %d", len(req.Text))
+	// 按字符数（rune）校验，与 Python 端 Pydantic max_length=1000 对齐
+	textLen := utf8.RuneCountInString(req.Text)
+	if textLen < 1 || textLen > 1000 {
+		return inference.GenerateOptions{}, fmt.Errorf("text length must be 1..1000, got %d", textLen)
 	}
 	if req.VoiceName == "" {
 		return inference.GenerateOptions{}, fmt.Errorf("voice_name is required")

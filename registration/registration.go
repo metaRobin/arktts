@@ -23,13 +23,13 @@ import (
 
 // StatusResponse 是 /api/registration/status 的响应。
 type StatusResponse struct {
-	Available         bool   `json:"available"`
-	EncoderModel      string `json:"encoder_model"`
-	ManifestExists    bool   `json:"manifest_exists"`
-	FingerprintMatch  bool   `json:"fingerprint_match"`
-	FFmpegAvailable   bool   `json:"ffmpeg_available"`
-	ModelFingerprint  string `json:"model_fingerprint,omitempty"`
-	LocalFingerprint  string `json:"local_fingerprint,omitempty"`
+	Available        bool   `json:"available"`
+	EncoderModel     string `json:"encoder_model"`
+	ManifestExists   bool   `json:"manifest_exists"`
+	FingerprintMatch bool   `json:"fingerprint_match"`
+	FFmpegAvailable  bool   `json:"ffmpeg_available"`
+	ModelFingerprint string `json:"model_fingerprint,omitempty"`
+	LocalFingerprint string `json:"local_fingerprint,omitempty"`
 }
 
 // Registration 管理 voice 注册流程。
@@ -94,8 +94,8 @@ func (r *Registration) Register(name, referenceText string, audioData []byte, ov
 	if err := validateName(name); err != nil {
 		return err
 	}
-	if referenceText == "" {
-		return fmt.Errorf("reference_text is required")
+	if err := ValidateReferenceText(referenceText); err != nil {
+		return err
 	}
 
 	// 3. 校验音频大小
@@ -227,6 +227,24 @@ func (r *Registration) Register(name, referenceText string, audioData []byte, ov
 		return fmt.Errorf("atomic rename voice dir: %w", err)
 	}
 
+	return nil
+}
+
+// placeholderReferenceText 是上游文档示例中的占位参考文本。
+// 若把它当作真实转写注册，参考音频与参考文本不匹配，长文本合成时模型容易提前
+// 结束（截断）或进入重复循环。
+const placeholderReferenceText = "The exact transcript of the reference recording."
+
+// ValidateReferenceText 校验注册时提供的参考文本。
+// 参考文本必须是参考音频的真实逐字转写，并与音频时长/语言一致。
+func ValidateReferenceText(text string) error {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return fmt.Errorf("reference_text is required")
+	}
+	if strings.EqualFold(trimmed, placeholderReferenceText) {
+		return fmt.Errorf("reference_text must be the exact transcript of the reference audio, not the example placeholder")
+	}
 	return nil
 }
 

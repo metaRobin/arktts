@@ -87,7 +87,7 @@ const indexHTML = `<!DOCTYPE html>
     <div class="row">
       <div class="field">
         <label>Temperature</label>
-        <input type="number" id="tts-temp" value="0.3" min="0" max="2" step="0.1">
+        <input type="number" id="tts-temp" value="0.7" min="0" max="2" step="0.1">
       </div>
       <div class="field">
         <label>Top P</label>

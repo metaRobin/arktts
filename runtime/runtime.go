@@ -191,6 +191,10 @@ func (r *Runtime) Engine() *inference.Engine { return r.engine }
 
 // Synthesize 执行完整 TTS 推理：构造 prompt → 生成 codes → codec 解码 → 音频。
 // 需要先调用 InitEngine 初始化推理引擎。
+//
+// 长文本会先按句子切分为多段（每段不超过 defaultMaxSegmentRunes 个字符），
+// 逐段合成后在段间插入短暂静音并拼接音频；短文本走原有单段路径，
+// 与 Python 端单段输出保持一致。
 func (r *Runtime) Synthesize(text, voiceName string, opts inference.GenerateOptions) ([]float32, [][]int64, error) {
 	if r.engine == nil {
 		return nil, nil, fmt.Errorf("engine not initialized; call InitEngine first")
@@ -200,27 +204,72 @@ func (r *Runtime) Synthesize(text, voiceName string, opts inference.GenerateOpti
 	opts.Text = text
 	opts.Voice = voiceName
 
-	// 构造 prompt 矩阵
-	promptMatrix, err := r.BuildPrompt(text, voiceName)
-	if err != nil {
-		return nil, nil, fmt.Errorf("build prompt: %w", err)
+	segments := SplitText(text, defaultMaxSegmentRunes)
+	if len(segments) <= 1 {
+		// 单段：保持原有逻辑（与 Python synthesize 完全一致）
+		promptMatrix, err := r.BuildPrompt(text, voiceName)
+		if err != nil {
+			return nil, nil, fmt.Errorf("build prompt: %w", err)
+		}
+
+		// 检查 prompt 长度
+		promptLen := len(promptMatrix[0][0])
+		if promptLen >= r.manifest.MaxSeqLen {
+			return nil, nil, fmt.Errorf("prompt length %d exceeds max sequence length %d",
+				promptLen, r.manifest.MaxSeqLen)
+		}
+
+		// 执行推理
+		return r.engine.Synthesize(promptMatrix, opts)
 	}
 
-	// 检查 prompt 长度
-	promptLen := len(promptMatrix[0][0])
-	if promptLen >= r.manifest.MaxSeqLen {
-		return nil, nil, fmt.Errorf("prompt length %d exceeds max sequence length %d",
-			promptLen, r.manifest.MaxSeqLen)
+	gapSamples := segmentGapSamples(r.manifest.SampleRate)
+	var allAudio []float32
+	var allCodes [][]int64
+
+	for i, seg := range segments {
+		promptMatrix, err := r.BuildPrompt(seg, voiceName)
+		if err != nil {
+			return nil, nil, fmt.Errorf("build prompt segment %d: %w", i, err)
+		}
+		promptLen := len(promptMatrix[0][0])
+		if promptLen >= r.manifest.MaxSeqLen {
+			return nil, nil, fmt.Errorf("prompt length %d exceeds max sequence length %d (segment %d)",
+				promptLen, r.manifest.MaxSeqLen, i)
+		}
+
+		audio, codes, err := r.engine.Synthesize(promptMatrix, opts)
+		if err != nil {
+			return nil, nil, fmt.Errorf("synthesize segment %d: %w", i, err)
+		}
+
+		if i > 0 && gapSamples > 0 {
+			allAudio = append(allAudio, make([]float32, gapSamples)...)
+		}
+		allAudio = append(allAudio, audio...)
+
+		// 拼接 codes（不含段间静音）
+		if allCodes == nil {
+			allCodes = make([][]int64, len(codes))
+			for cb := range codes {
+				allCodes[cb] = append([]int64(nil), codes[cb]...)
+			}
+		} else {
+			for cb := range codes {
+				allCodes[cb] = append(allCodes[cb], codes[cb]...)
+			}
+		}
 	}
 
-	// 执行推理
-	return r.engine.Synthesize(promptMatrix, opts)
+	return allAudio, allCodes, nil
 }
 
 // Stream 以流式方式生成音频，分块返回。
 // 需要先调用 InitEngine 初始化推理引擎。
 // chunkFrames 控制每批解码的 codec 帧数（<=0 时默认 12）。
 // ctx 取消时尽快停止生成并关闭 channel。
+//
+// 长文本按句子切分为多段后依次流式合成，段间插入与 Synthesize 相同的短暂静音。
 func (r *Runtime) Stream(ctx context.Context, text, voiceName string, opts inference.GenerateOptions, chunkFrames int) (<-chan inference.StreamEvent, error) {
 	if r.engine == nil {
 		return nil, fmt.Errorf("engine not initialized; call InitEngine first")
@@ -229,16 +278,100 @@ func (r *Runtime) Stream(ctx context.Context, text, voiceName string, opts infer
 	opts.Text = text
 	opts.Voice = voiceName
 
-	promptMatrix, err := r.BuildPrompt(text, voiceName)
-	if err != nil {
-		return nil, fmt.Errorf("build prompt: %w", err)
+	segments := SplitText(text, defaultMaxSegmentRunes)
+	if len(segments) <= 1 {
+		// 单段：保持原有逻辑（与 Python stream 对齐的流式解码）
+		promptMatrix, err := r.BuildPrompt(text, voiceName)
+		if err != nil {
+			return nil, fmt.Errorf("build prompt: %w", err)
+		}
+		promptLen := len(promptMatrix[0][0])
+		if promptLen >= r.manifest.MaxSeqLen {
+			return nil, fmt.Errorf("prompt length %d exceeds max sequence length %d",
+				promptLen, r.manifest.MaxSeqLen)
+		}
+		return r.engine.Stream(ctx, promptMatrix, opts, chunkFrames)
 	}
 
-	promptLen := len(promptMatrix[0][0])
-	if promptLen >= r.manifest.MaxSeqLen {
-		return nil, fmt.Errorf("prompt length %d exceeds max sequence length %d",
-			promptLen, r.manifest.MaxSeqLen)
+	// 预先校验每段 prompt 长度，避免流式开始后才失败
+	for i, seg := range segments {
+		promptLen, err := r.PromptLen(seg, voiceName)
+		if err != nil {
+			return nil, fmt.Errorf("prompt len segment %d: %w", i, err)
+		}
+		if promptLen >= r.manifest.MaxSeqLen {
+			return nil, fmt.Errorf("prompt length %d exceeds max sequence length %d (segment %d)",
+				promptLen, r.manifest.MaxSeqLen, i)
+		}
 	}
 
-	return r.engine.Stream(ctx, promptMatrix, opts, chunkFrames)
+	gapSamples := segmentGapSamples(r.manifest.SampleRate)
+	eventCh := make(chan inference.StreamEvent, 4)
+	go func() {
+		defer close(eventCh)
+
+		seq := 0
+		totalFrames := 0
+		send := func(ev inference.StreamEvent) bool {
+			select {
+			case <-ctx.Done():
+				return false
+			case eventCh <- ev:
+				return true
+			}
+		}
+
+		for i, seg := range segments {
+			if ctx.Err() != nil {
+				return
+			}
+			if i > 0 && gapSamples > 0 {
+				if !send(inference.StreamEvent{
+					Type:       "audio_chunk",
+					Seq:        seq,
+					Audio:      make([]float32, gapSamples),
+					FrameCount: totalFrames,
+				}) {
+					return
+				}
+				seq++
+			}
+
+			promptMatrix, err := r.BuildPrompt(seg, voiceName)
+			if err != nil {
+				send(inference.StreamEvent{Type: "error", Err: fmt.Errorf("build prompt segment %d: %w", i, err)})
+				return
+			}
+			evCh, err := r.engine.Stream(ctx, promptMatrix, opts, chunkFrames)
+			if err != nil {
+				send(inference.StreamEvent{Type: "error", Err: fmt.Errorf("stream segment %d: %w", i, err)})
+				return
+			}
+
+			baseFrames := totalFrames
+			for ev := range evCh {
+				switch ev.Type {
+				case "audio_chunk":
+					ev.Seq = seq
+					ev.FrameCount = baseFrames + ev.FrameCount
+					if !send(ev) {
+						return
+					}
+					seq++
+				case "complete":
+					totalFrames = baseFrames + ev.FrameCount
+				case "error":
+					send(ev)
+					return
+				}
+			}
+			if ctx.Err() != nil {
+				return
+			}
+		}
+
+		send(inference.StreamEvent{Type: "complete", FrameCount: totalFrames})
+	}()
+
+	return eventCh, nil
 }

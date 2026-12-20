@@ -914,9 +914,13 @@ type StreamEvent struct {
 
 // Stream 以流式方式生成 codec 帧并分批解码为音频块。
 //
-// 每 chunkFrames 帧调用一次 codec decoder，发出一个 "audio_chunk" 事件；
-// 生成结束后发出 "complete" 事件。ctx 取消时直接关闭 channel（无 cancelled 事件，
-// 由上层 HTTP handler 决定如何响应）。
+// 解码逻辑对齐 Python runtime.stream：
+//   - 每生成 chunkFrames 帧，用最近 stream_context_frames 帧 + 当前 chunk 的滑动窗口解码，
+//     让 codec decoder 获得足够的声学上下文；
+//   - 每次只输出除最后 stream_guard_frames 帧之外的稳定部分，避免后续窗口重复输出；
+//   - 生成结束后 flush 剩余帧，并发出 "complete" 事件。
+//
+// ctx 取消时直接关闭 channel（无 cancelled 事件，由上层 HTTP handler 决定如何响应）。
 func (e *Engine) Stream(ctx context.Context, promptMatrix [][][]int64, opts GenerateOptions, chunkFrames int) (<-chan StreamEvent, error) {
 	if chunkFrames <= 0 {
 		chunkFrames = 12
@@ -927,13 +931,24 @@ func (e *Engine) Stream(ctx context.Context, promptMatrix [][][]int64, opts Gene
 		return nil, err
 	}
 
+	m := e.manifest
+	hop := m.CodecHopLength
+	if hop <= 0 {
+		hop = 2048
+	}
+	contextFrames := m.StreamContextFrames
+	if contextFrames <= 0 {
+		contextFrames = 128
+	}
+	guardSamples := m.StreamGuardFrames * hop
+
 	eventCh := make(chan StreamEvent, 4)
 	go func() {
 		defer close(eventCh)
 
-		var buffer []GeneratedFrame
+		var allFrames []GeneratedFrame
 		var seq int
-		var totalFrames int
+		emittedSamples := 0
 
 		for res := range ch {
 			if res.Err != nil {
@@ -944,36 +959,53 @@ func (e *Engine) Stream(ctx context.Context, promptMatrix [][][]int64, opts Gene
 				return
 			}
 
-			buffer = append(buffer, res.Frame)
-			totalFrames++
+			allFrames = append(allFrames, res.Frame)
+			if len(allFrames)%chunkFrames != 0 {
+				continue
+			}
 
-			if len(buffer) >= chunkFrames {
-				audio, err := e.decodeFrames(buffer)
-				if err != nil {
-					eventCh <- StreamEvent{Type: "error", Err: fmt.Errorf("decode chunk %d: %w", seq, err)}
-					return
-				}
-				eventCh <- StreamEvent{Type: "audio_chunk", Seq: seq, Audio: audio, FrameCount: totalFrames}
+			startFrame := max(0, len(allFrames)-contextFrames-chunkFrames)
+			audio, err := e.decodeFrames(allFrames[startFrame:])
+			if err != nil {
+				eventCh <- StreamEvent{Type: "error", Err: fmt.Errorf("decode chunk %d: %w", seq, err)}
+				return
+			}
+			absoluteStart := startFrame * hop
+			stableEnd := absoluteStart + max(0, len(audio)-guardSamples)
+			begin := max(0, emittedSamples-absoluteStart)
+			end := max(begin, stableEnd-absoluteStart)
+			if end > begin {
+				chunk := audio[begin:end]
+				emittedSamples += len(chunk)
+				eventCh <- StreamEvent{Type: "audio_chunk", Seq: seq, Audio: chunk, FrameCount: len(allFrames)}
 				seq++
-				buffer = buffer[:0]
 			}
 		}
 
 		if ctx.Err() != nil {
 			return
 		}
-
-		// flush 剩余帧
-		if len(buffer) > 0 {
-			audio, err := e.decodeFrames(buffer)
-			if err != nil {
-				eventCh <- StreamEvent{Type: "error", Err: fmt.Errorf("decode tail: %w", err)}
-				return
-			}
-			eventCh <- StreamEvent{Type: "audio_chunk", Seq: seq, Audio: audio, FrameCount: totalFrames}
+		if len(allFrames) == 0 {
+			eventCh <- StreamEvent{Type: "error", Err: fmt.Errorf("model produced no codec frames")}
+			return
 		}
 
-		eventCh <- StreamEvent{Type: "complete", FrameCount: totalFrames}
+		// flush 剩余帧（与 Python runtime.stream 的收尾逻辑一致）
+		startFrame := max(0, len(allFrames)-contextFrames-chunkFrames)
+		audio, err := e.decodeFrames(allFrames[startFrame:])
+		if err != nil {
+			eventCh <- StreamEvent{Type: "error", Err: fmt.Errorf("decode tail: %w", err)}
+			return
+		}
+		absoluteStart := startFrame * hop
+		begin := max(0, emittedSamples-absoluteStart)
+		if begin < len(audio) {
+			chunk := audio[begin:]
+			emittedSamples += len(chunk)
+			eventCh <- StreamEvent{Type: "audio_chunk", Seq: seq, Audio: chunk, FrameCount: len(allFrames)}
+		}
+
+		eventCh <- StreamEvent{Type: "complete", FrameCount: len(allFrames)}
 	}()
 
 	return eventCh, nil
