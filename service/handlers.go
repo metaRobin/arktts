@@ -123,6 +123,16 @@ func (s *Server) synthesize(text, voice string, opts inference.GenerateOptions) 
 		return nil, &httpError{status: http.StatusServiceUnavailable, msg: "engine not initialized"}
 	}
 
+	// 入队名额控制：队列满时立即 429，避免高并发下请求无限堆积
+	if !s.tryAcquireAdmission() {
+		return nil, &httpError{
+			status: http.StatusTooManyRequests,
+			msg:    "server busy",
+			detail: fmt.Sprintf("too many pending requests (max %d)", cap(s.admission)),
+		}
+	}
+	defer s.releaseAdmission()
+
 	s.requestLock.Lock()
 	defer s.requestLock.Unlock()
 

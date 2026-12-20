@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"net/http"
 
 	"github.com/metaRobin/arktts/audio"
@@ -47,6 +48,14 @@ func (s *Server) streamTTS(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "streaming not supported", "")
 		return
 	}
+
+	// 入队名额控制：队列满时立即 429，避免高并发下请求无限堆积
+	if !s.tryAcquireAdmission() {
+		writeError(w, http.StatusTooManyRequests, "server busy",
+			fmt.Sprintf("too many pending requests (max %d)", cap(s.admission)))
+		return
+	}
+	defer s.releaseAdmission()
 
 	// ctx 绑定客户端连接 + 可被 cancelTTS 取消
 	ctx, cancel := context.WithCancel(r.Context())

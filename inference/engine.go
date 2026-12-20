@@ -789,9 +789,7 @@ func (e *Engine) IterCodesStream(ctx context.Context, promptMatrix [][][]int64, 
 		defer e.putSlowCaches(slowCaches)
 
 		var previous []int
-		begin := m.SemanticBeginID
 		stop := m.ImEndID
-		codebookSize := m.CodebookSize
 
 		for step := 0; step < maxNewTokens; step++ {
 			if ctx.Err() != nil {
@@ -808,37 +806,11 @@ func (e *Engine) IterCodesStream(ctx context.Context, promptMatrix [][][]int64, 
 				previous = previous[len(previous)-10:]
 			}
 
-			fastCaches := e.getFastCaches()
-
-			_, err := e.FastStep(hidden, 0, true, 0, fastCaches)
+			codebooks, err := e.sampleCodebooks(hidden, semantic, opts, rng)
 			if err != nil {
-				e.putFastCaches(fastCaches)
-				ch <- iterResult{Err: fmt.Errorf("fast step 0: %w", err)}
+				ch <- iterResult{Err: err}
 				return
 			}
-
-			token := semantic - begin
-			if token < 0 {
-				token = 0
-			} else if token >= codebookSize {
-				token = codebookSize - 1
-			}
-
-			codebooks := make([]int64, 0, numCodebooks)
-			codebooks = append(codebooks, int64(token))
-
-			for fastPos := 1; fastPos < numCodebooks; fastPos++ {
-				fastLogits, err := e.FastStep(hidden, int64(token), false, int64(fastPos), fastCaches)
-				if err != nil {
-					e.putFastCaches(fastCaches)
-					ch <- iterResult{Err: fmt.Errorf("fast step %d: %w", fastPos, err)}
-					return
-				}
-				token = Sample(fastLogits, opts.Temperature, opts.TopP, opts.TopK, rng)
-				codebooks = append(codebooks, int64(token))
-			}
-
-			e.putFastCaches(fastCaches)
 
 			select {
 			case <-ctx.Done():
@@ -864,6 +836,48 @@ func (e *Engine) IterCodesStream(ctx context.Context, promptMatrix [][][]int64, 
 	}()
 
 	return ch, nil
+}
+
+// sampleCodebooks 执行一轮 fast AR 采样：由 semantic token 出发生成 num_codebooks 个 codebook token。
+//
+// fast KV cache 在本函数内从池中获取并以 defer 归还，
+// 任一步出错（或内部 panic）都不会导致缓存泄漏出池外。
+func (e *Engine) sampleCodebooks(hidden []float32, semantic int, opts GenerateOptions, rng *PCG64) ([]int64, error) {
+	m := e.manifest
+	numCodebooks := m.NumCodebooks
+	begin := m.SemanticBeginID
+	codebookSize := m.CodebookSize
+
+	fastCaches := e.getFastCaches()
+	defer e.putFastCaches(fastCaches)
+
+	// 第 0 步: position=0, use_slow_hidden=true, token_id=0（仅初始化 fast cache，返回值不使用）
+	if _, err := e.FastStep(hidden, 0, true, 0, fastCaches); err != nil {
+		return nil, fmt.Errorf("fast step 0: %w", err)
+	}
+
+	// 第一个 codebook token 由 semantic token 偏移得到
+	token := semantic - begin
+	if token < 0 {
+		token = 0
+	} else if token >= codebookSize {
+		token = codebookSize - 1
+	}
+
+	codebooks := make([]int64, 0, numCodebooks)
+	codebooks = append(codebooks, int64(token))
+
+	// 后续 fast steps: position=1..num_codebooks-1
+	for fastPos := 1; fastPos < numCodebooks; fastPos++ {
+		fastLogits, err := e.FastStep(hidden, int64(token), false, int64(fastPos), fastCaches)
+		if err != nil {
+			return nil, fmt.Errorf("fast step %d: %w", fastPos, err)
+		}
+		token = Sample(fastLogits, opts.Temperature, opts.TopP, opts.TopK, rng)
+		codebooks = append(codebooks, int64(token))
+	}
+
+	return codebooks, nil
 }
 
 // IterCodes 是 TTS codec 生成循环的同步封装，复刻 Python iter_codes。

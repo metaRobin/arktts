@@ -11,10 +11,18 @@ import (
 	"github.com/metaRobin/arktts/runtime"
 )
 
+// maxPendingRequests 是允许同时排队等待推理的请求数上限（含正在推理的 1 个）。
+//
+// requestLock 已把推理并发限制为 1（ONNX session 并发 Run 不保证线程安全）；
+// admission 进一步限制等待队列长度，队列满时立即返回 429，
+// 避免极端高并发下请求无限堆积、客户端长时间挂起。
+const maxPendingRequests = 8
+
 // Server 是 TTS HTTP 服务，封装 runtime 与请求串行锁。
 //
 // requestLock 串行化所有推理请求（与 Python request_lock 一致），
 // 因为 ONNX session 的并发 Run 不保证线程安全。
+// admission 是缓冲通道充当信号量，限制同时排队等待推理的请求数。
 // activeStopMu 保护 activeStop，供 /api/tts/cancel 取消当前流式推理。
 type Server struct {
 	rt          *runtime.Runtime
@@ -29,6 +37,9 @@ type Server struct {
 
 	activeStopMu sync.Mutex
 	activeStop   context.CancelFunc
+
+	// admission 限制同时排队等待推理的请求数（容量 maxPendingRequests）。
+	admission chan struct{}
 }
 
 // New 创建 Server。rt 应已调用 InitEngine；否则 /api/health 报 engine_ready=false，
@@ -44,7 +55,23 @@ func New(rt *runtime.Runtime, threads int, registrationDir string) *Server {
 		registration:    reg,
 		registrationDir: registrationDir,
 		startedAt:       time.Now(),
+		admission:       make(chan struct{}, maxPendingRequests),
 	}
+}
+
+// tryAcquireAdmission 尝试占用一个排队名额；队列已满时返回 false。
+func (s *Server) tryAcquireAdmission() bool {
+	select {
+	case s.admission <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseAdmission 释放排队名额。
+func (s *Server) releaseAdmission() {
+	<-s.admission
 }
 
 // Routes 返回 HTTP 路由树。
